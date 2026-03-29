@@ -1,0 +1,16 @@
+#!/bin/sh
+mount -t proc     proc     /proc  2>/dev/null
+mount -t sysfs    sysfs    /sys   2>/dev/null
+mount -t devtmpfs devtmpfs /dev   2>/dev/null || true
+
+echo ""
+echo "================================"
+echo "         hello world"
+echo "================================"
+echo ""
+
+sync
+poweroff -f          2>/dev/null
+reboot   -f          2>/dev/null
+echo o > /proc/sysrq-trigger 2>/dev/null
+while true; do sleep 1; done

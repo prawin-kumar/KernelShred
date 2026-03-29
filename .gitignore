@@ -1,0 +1,13 @@
+# Working directory – kernel source and build artefacts
+# These are large and should not be committed to the repository.
+work/
+
+# Benchmark result files (saved next to the run scripts for easy access)
+benchmark_results.txt
+benchmark_results/
+
+# Editor / OS artefacts
+.DS_Store
+*.swp
+*.swo
+*~

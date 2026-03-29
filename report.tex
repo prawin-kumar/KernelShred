@@ -1,0 +1,463 @@
+\documentclass[12pt,a4paper]{article}
+
+% ── Packages ──────────────────────────────────────────────────────────────────
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{parskip}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{fancyhdr}
+\usepackage{amssymb}
+
+% ── Page style ────────────────────────────────────────────────────────────────
+\pagestyle{fancy}
+\fancyhf{}
+\cfoot{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+% ── Section formatting ────────────────────────────────────────────────────────
+\titleformat{\section}{\large\bfseries}{\thesection}{1em}{}[\vspace{-4pt}\rule{\linewidth}{0.5pt}\vspace{2pt}]
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{1em}{}
+\titleformat{\subsubsection}{\normalsize\itshape}{\thesubsubsection}{1em}{}
+
+% ── Colours ───────────────────────────────────────────────────────────────────
+\definecolor{accent}{HTML}{1565C0}
+
+% ── Hyperref ──────────────────────────────────────────────────────────────────
+\hypersetup{
+    colorlinks=true, linkcolor=accent, urlcolor=accent,
+    pdftitle={Technical Assessment -- QEMU Boot and Go Shred},
+}
+
+% ══════════════════════════════════════════════════════════════════════════════
+\begin{document}
+
+% ── Title ─────────────────────────────────────────────────────────────────────
+\begin{center}
+    {\LARGE\bfseries Technical Assessment}\\[0.4em]
+    {\large Bootable AMD64 Linux via QEMU \quad\&\quad Shred Tool in Go}\\[0.3em]
+    {\normalsize Prawin Kumar Srinivasa Kumar}\\[0.2em]
+    {\small \today}
+\end{center}
+\vspace{0.3em}
+\noindent\rule{\linewidth}{1pt}
+\vspace{0.2em}
+
+% ── Abstract ──────────────────────────────────────────────────────────────────
+\begin{quote}\small Abstract.
+This report describes the design reasoning, implementation approach, optimisation
+decisions, and testing methodology behind two exercises. Exercise~1 is a shell script
+that builds a minimal Linux system from source and boots it inside QEMU, printing
+``hello world'' without any login prompt, with an optional UEFI firmware boot path as
+a bonus. Exercise~2 is a Shred(path) function in Go that securely overwrites
+a file with cryptographically random data before deletion. For each exercise the report
+covers: how the original solution was constructed, why those specific design choices
+were made, how the system was subsequently optimised for size and speed, and how
+correctness was verified. Source: \url{https://github.com/prawin-kumar/KernelShred}.
+\end{quote}
+\vspace{0.4em}
+
+% ── ToC ───────────────────────────────────────────────────────────────────────
+\tableofcontents
+\newpage
+
+% ══════════════════════════════════════════════════════════════════════════════
+\section{Exercise 1: Bootable AMD64 Linux via QEMU}
+
+\subsection{What Was Required}
+
+The task was to write a shell script that creates and boots a minimal AMD64 Linux
+environment inside QEMU, printing ``hello world'' on the console on every boot with no
+user authentication or login prompt. The script had to be fully automated, handle its
+own dependencies, and avoid asking for input at build time. Producing a bootable disk
+image loadable via UEFI firmware was offered as a bonus.
+
+\subsection{Original Approach}
+
+\subsubsection{Compiling From Source}
+
+The first and most significant design decision was to compile both the Linux kernel and
+the userspace utilities from source rather than using a pre-built distribution kernel
+or a pre-packaged initramfs. This was done deliberately for three reasons.
+
+First, the bonus UEFI boot path requires EFI\_STUB to be present in the
+kernel, and DEVTMPFS\_MOUNT must be enabled for /dev to be usable
+before any userspace initialisation runs. Neither property is guaranteed in a generic
+distribution kernel. Compiling from source gives full, explicit control over exactly
+what ends up in the image.
+
+Second, building from source demonstrates the full boot chain from first principles:
+every component present in the running virtual machine was included deliberately.
+
+Third, it produces a reproducible, version-pinned result. The script downloads
+Linux~6.12.8 and BusyBox~1.36.1 from their canonical CDN URLs, so the same artefact
+is produced on any host that runs the script, regardless of what distribution packages
+are installed.
+
+\subsubsection{Kernel Configuration}
+
+The kernel was configured starting from make defconfig, which is the minimal
+valid x86\_64 baseline maintained by the kernel developers. Rather than using a
+pre-written .config file (which would require maintenance on every kernel
+version upgrade), the script uses scripts/config to enable or disable named
+symbols after the fact, then calls make olddefconfig to resolve any new
+dependency chains. This approach is version-agnostic and self-documenting: the
+enabled features are listed explicitly in the script by name, making it clear what is
+being turned on and why.
+
+The specific features enabled beyond the defconfig baseline are the 8250/16550 UART
+driver and its console backend (required for any output to appear in
+-nographic mode), the TTY layer and Unix domain sockets (required by
+BusyBox), automatic devtmpfs creation and mounting (so that /dev is
+populated before userspace runs), and the EFI stub and runtime services (for the
+UEFI bonus path).
+
+\subsubsection{Userspace: BusyBox}
+
+BusyBox was chosen as the sole userspace component because it provides a shell,
+init, and all the POSIX utilities needed (mount, echo) in a
+single binary of around 1~MiB. It is the standard choice for minimal embedded Linux
+systems.
+
+A critical requirement is that BusyBox is compiled as a fully static binary. The
+initramfs contains no dynamic linker and no libc, so any dynamically linked
+binary fails at runtime with an error that is difficult to diagnose. Static linking
+eliminates this failure mode entirely. On GCC~13 and later, BusyBox's
+CONFIG\_WERROR option causes the build to fail on new compiler warnings that
+were not present in older toolchains; this is disabled before the build runs to ensure
+compatibility with modern distributions without modifying the BusyBox source.
+
+\subsubsection{Init System Design}
+
+Rather than writing a bare /init shell script as PID~1, the system uses
+BusyBox init with an inittab configuration file. BusyBox
+init properly reaps zombie processes (handles SIGCHLD), which a
+plain shell does not. It also provides automatic console respawn without additional
+scripting, and more accurately reflects real embedded system practice.
+
+The inittab entry that satisfies the no-login requirement is a
+respawn line that runs /bin/sh directly on the console device.
+BusyBox init opens the console and execs the shell without going
+through getty or login, so there is no password prompt whatsoever.
+
+The startup script (/etc/init.d/rcS) is run once at sysinit time. It mounts
+the three virtual filesystems that a running Linux system requires (proc,
+sysfs, devtmpfs) and prints the required message. Mounting
+devtmpfs in the startup script as well as relying on the kernel's auto-mount
+ensures /dev is available even if the kernel-side mount was not triggered.
+
+\subsubsection{Initramfs as Root}
+
+The root filesystem is packed into a newc-format cpio archive and compressed
+with gzip. This is the only initramfs format that the Linux kernel
+decompresses natively. Critically, the initramfs \textit{is} the root filesystem for the
+lifetime of the virtual machine, as no real block device exists to pivot to. This
+design makes the image fully self-contained and eliminates an entire class of
+boot failures related to locating and mounting a root partition.
+
+\subsubsection{Direct QEMU Boot}
+
+The original boot method uses QEMU's direct kernel loading flags to pass the kernel
+image and initramfs to the guest without any firmware involvement. The key
+command-line parameters are console=ttyS0 (routes all kernel and userspace
+output to the serial port, which -nographic maps to the host terminal),
+rdinit=/sbin/init (tells the kernel to exec BusyBox init as PID~1), and
+quiet (suppresses verbose kernel boot messages so that ``hello world'' is
+clearly visible). Networking is disabled (-net none) to eliminate the
+DHCP timeout that would otherwise occur on every boot.
+
+KVM acceleration is used when /dev/kvm is writable, which is the case on
+bare-metal Linux hosts with hardware virtualisation enabled. Rather than hard-coding
+-enable-kvm, the script tests for the device at runtime so the identical
+script works in CI environments and nested VMs where KVM is unavailable, falling back
+to software emulation automatically.
+
+\subsubsection{UEFI Firmware Boot (Bonus)}
+
+The UEFI boot path required the same kernel and initramfs but a completely different
+delivery mechanism. Instead of QEMU loading the kernel directly, OVMF (the open-source UEFI implementation) locates a GRUB bootloader on a
+GPT-partitioned disk image, which in turn loads the kernel and initramfs.
+This reflects the firmware-driven boot sequence used by physical machines.
+
+The disk image is a 128~MiB file formatted with a single EFI System Partition (ESP)
+on a GPT layout. Only one partition is required since the initramfs serves as the
+root filesystem throughout; no second data partition is needed,
+and neither switch\_root nor pivot\_root is called. GRUB is installed to
+the UEFI fallback path (EFI/BOOT/BOOTX64.EFI) using the removable flag,
+meaning the image boots on any UEFI system without needing host firmware variables to
+be written. The GRUB configuration specifies rdinit=/sbin/init so the
+remainder of the boot process is identical to the direct-boot path.
+
+Loop device and mount point cleanup is handled by registering cleanup actions with
+trap \ldots{} EXIT, which ensures resources are always released even if the
+script exits mid-way due to an error. This prevents mount-point or device leaks on
+the host regardless of how the script terminates.
+
+\subsection{Optimisation}
+
+\subsubsection{Motivation}
+
+After the original script (run.sh) was working correctly, a second script
+(run\_optim.sh) was created to investigate how minimal a conforming Linux
+image could be made in terms of kernel size, build time, and boot time.
+A benchmark script (benchmark.sh) was written to quantify the gains
+objectively.
+
+\subsubsection{Kernel: tinyconfig Instead of defconfig}
+
+The key change in the optimised build is the starting kernel configuration.
+make tinyconfig produces the absolute minimum kernel configuration that still
+compiles, with every feature disabled by default. Only the symbols explicitly required
+by this exercise are then enabled. The same feature set as the original is added
+(UART, TTY, devtmpfs, EFI stub), but an additional set of defconfig-enabled subsystems
+are now explicitly disabled: symmetric multiprocessing, swapping, memory compaction,
+BPF, module loading, all filesystems except the virtual ones, all network drivers,
+and all debugging infrastructure. Each removal reduces both the compressed kernel
+image size and the number of device initialisation paths executed at runtime.
+
+The trade-off is that the optimised kernel will only boot this specific class of
+virtual machine. This is acceptable given that the kernel's sole purpose is to
+demonstrate the boot sequence and produce the required output.
+
+\subsubsection{Script Isolation}
+
+The cmd\_clean function in run\_optim.sh deliberately preserves the
+shared source tarballs and the compiled BusyBox binary, removing only the optimised
+kernel tree and rootfs artefacts. This reflects a practical engineering concern: when iterating on kernel configuration,
+re-downloading sources or rebuilding BusyBox on each clean cycle is unnecessary. It also maintains benchmark fairness: since BusyBox is pre-built once
+and shared between both variants, its build time does not contribute asymmetric
+noise to either measurement.
+
+\subsection{Benchmarking}
+
+\subsubsection{Methodology}
+
+Accurate build and boot measurements required careful isolation of variables. Compiler
+caches (ccache) are disabled for the duration of benchmark runs so that each
+timed build performs genuine compilation work rather than replaying cached outputs.
+Source tarballs are pre-downloaded before timing begins because network latency is not
+a property of the build system. BusyBox is pre-compiled once (untimed) and shared
+between both kernel builds, since BusyBox is identical between the two variants and
+adding it to both measurements would contribute identical noise without producing
+useful signal.
+
+Boot time is measured using a dedicated benchmark initramfs. This initramfs contains
+a custom /init that prints ``hello world'' and immediately calls
+poweroff -f. QEMU is invoked with -no-reboot and the script records
+the wall-clock time from launch to QEMU exit. Because the guest powers off
+programmatically rather than waiting for user input, the measurement is fully
+deterministic and repeatable without manual intervention.
+
+A critical implementation constraint is that all progress messages in the benchmark
+script are directed to stderr, never to stdout. This is
+necessary because boot times are captured using shell command substitution
+(\$(\ldots{})), which captures only stdout. Any informational
+message accidentally written to stdout would be interpolated into the timing
+variable instead of the numeric result, corrupting the measurement.
+
+\subsubsection{Results}
+
+\begin{center}
+\renewcommand{\arraystretch}{1.3}
+\begin{tabular}{lrrr}
+\toprule
+Variant & Kernel size & Build time & Boot time \\
+\midrule
+Original (defconfig)   & 13\,MiB  & 865\,s  & 3\,778\,ms \\
+Optimised (tinyconfig) &  1.5\,MiB &  276\,s  & 1\,866\,ms \\
+\midrule
+Reduction              & $-$88\,\% & $-$68\,\% & $-$51\,\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The 88\,\% size reduction comes almost entirely from removing unused subsystems.
+The 68\,\% build-time reduction follows directly: there is substantially less code to
+compile. The 51\,\% boot-time reduction comes from a smaller kernel to decompress and
+fewer device initialisation paths to execute at runtime.
+
+% ══════════════════════════════════════════════════════════════════════════════
+\section{Exercise 2: Shred Tool in Go}
+
+\subsection{What Was Required}
+
+The task was to implement a Shred(path string) error function in Go that
+overwrites a given file three times with random data and then deletes it. A test suite
+was required, along with a discussion of use cases, advantages, drawbacks, and which
+test cases would and would not be straightforward to implement.
+
+\subsection{Design and Original Approach}
+
+\subsubsection{Why Three Passes of Random Data}
+
+The three-pass overwrite corresponds to DoD~5220.22-M, the most widely cited
+government data erasure standard. Each pass uses unpredictable data so that an
+adversary recovering the storage medium cannot reconstruct the original content by
+subtracting known overwrite patterns. This rules out fixed-value overwrites (all
+zeroes, all ones) as sufficient on their own.
+
+\subsubsection{Source of Randomness: \texttt{crypto/rand}}
+
+Go's standard library provides two random sources: math/rand (a
+pseudo-random number generator driven by a deterministic internal state) and
+crypto/rand (a wrapper around the operating system CSPRNG, which on Linux
+reads from the kernel entropy pool). The function uses crypto/rand because
+its output bytes are cryptographically unpredictable: an observer who sees the
+overwrite data cannot reconstruct what the original file contained. math/rand
+provides no such guarantee; its output is entirely determined by a reproducible seed.
+
+\subsubsection{Durability Guarantee: \texttt{Sync()} After Each Pass}
+
+Calling os.File.Write does not immediately commit data to the storage medium;
+it populates the kernel's page cache and returns. Without an explicit flush, a power
+failure after writing pass~1 but before writing pass~2 could result in none or only
+some of the overwrites reaching the medium. f.Sync() is called after every
+pass. On Linux this maps to fsync(2), which blocks until the kernel confirms
+the data has reached the storage device's own cache. This provides a per-pass
+durability guarantee rather than relying on the OS to batch all three passes together.
+
+\subsubsection{Memory-Efficient Writes via \texttt{io.CopyN}}
+
+The function writes random data using io.CopyN(f, rand.Reader, size).
+crypto/rand.Reader implements io.Reader and io.CopyN uses
+an internal copy loop, reading from the source in chunks and writing to the
+destination. The function never holds the entire file's worth of random bytes in
+memory simultaneously, and handles files of any size with equal efficiency.
+
+\subsubsection{The \texttt{overwritePasses} Helper}
+
+The overwrite logic is extracted into a separate helper function
+(overwritePasses). This has one specific correctness reason beyond
+organisation: Go's defer f.Close() only executes when the enclosing function
+returns. By placing the file open, overwrite loop, and close inside the helper, the
+file descriptor is guaranteed to be released before os.Remove is called. On
+Windows, deleting an open file handle fails; making the close explicit and prior to
+removal is the portable, correct behaviour.
+
+\subsubsection{File Open Mode: \texttt{O\_RDWR}}
+
+The file is opened with os.O\_RDWR rather than os.O\_WRONLY because
+Seek is called to rewind to byte zero before each pass. On some platforms and
+filesystems, seeking on a write-only descriptor to a position that was not previously
+written causes undefined behaviour. O\_RDWR makes seek behaviour well-defined
+with no practical performance cost.
+
+\subsection{Iteration and Refinement}
+
+The initial version called os.Stat(path) before opening the file to get its
+size. This introduces a TOCTOU (time-of-check/time-of-use) race: the file could be
+replaced between the stat call and the open. The final version calls
+f.Stat() on the already-open file descriptor, eliminating that race window.
+
+Empty files (size zero) required an explicit guard around the io.CopyN call.
+Requesting a copy of zero bytes is a no-op with some implementations but returns an
+error with others. The explicit guard makes the contract clear: an empty file is a
+valid input to Shred and is deleted without any write attempts.
+
+Error handling is fail-fast: the first error from any pass or from the final
+os.Remove is returned immediately. There is no partial-success path. If
+overwriting fails, deletion is not attempted and the partially-overwritten file remains
+on disk. This is safer than silently deleting a file whose content may not have been
+fully erased, and it makes the failure visible to the caller.
+
+\subsection{Testing}
+
+\subsubsection{Approach}
+
+Tests exercise the function through its public API rather than testing internal state.
+Each test creates a temporary file, calls Shred, and asserts on the
+observable outcome: whether the file exists afterwards, whether an error was returned,
+and whether any readable content survived. Tests are isolated; each operates on a
+fresh temporary file and may therefore run in any order and in parallel. The -race
+flag was used during development to confirm absence of data races.
+
+\subsubsection{Implemented Test Cases}
+
+Eight tests are implemented and pass under go test -v -race:
+
+\begin{center}
+\renewcommand{\arraystretch}{1.3}
+\begin{tabular}{>{\ttfamily}p{1.1cm} p{5.5cm} p{5.8cm}}
+\toprule
+ID & Description & What it verifies \\
+\midrule
+TC-01 & Normal file deleted after Shred     & Basic happy path; file absent after call \\
+TC-02 & Original content does not survive   & Content gone, not just the directory entry \\
+TC-03 & Empty file (size~=~0)               & Zero-length edge case handled without error \\
+TC-04 & Binary content (0x00--0xFF)         & Data-type agnostic; non-text files handled \\
+TC-05 & Non-existent path returns error     & Open-failure path propagated correctly \\
+TC-06 & Path is a directory returns error   & Non-regular-file guard; O\_RDWR on a dir fails \\
+TC-07 & Read-only file returns error        & Permission failure propagated; skipped as root \\
+TC-08 & Multiple independent calls          & No shared state or file-descriptor leaks \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Discussion}
+
+\subsubsection{Use Cases}
+
+Shred is most useful where software writes a sensitive secret to a temporary
+file on disk and wants to ensure that the content cannot be recovered after the file
+is deleted. Concrete examples include:
+
+\begin{itemize}[noitemsep]
+    \item A service that decrypts a private key or credential to a temporary file for
+          a subprocess, then cleans up, minimising the window of exposure to
+          forensic recovery of the plaintext.
+    \item Regulatory compliance scenarios (GDPR, HIPAA, PCI-DSS) where demonstrable
+          erasure of personal or payment data is required.
+    \item CI/CD pipelines that write intermediate artefacts containing secrets, shredding
+          them at teardown regardless of how the pipeline exits.
+\end{itemize}
+
+\subsubsection{Advantages}
+
+The function presents a single-call API that is a drop-in for os.Remove.
+It has no external dependencies. Memory use is bounded regardless of file size via
+io.CopyN streaming. The per-pass Sync() call provides a durability
+guarantee for each overwrite individually. Three passes satisfy the widely-cited
+DoD~5220.22-M benchmark.
+
+\subsubsection{Limitations}
+
+The security guarantee offered by Shred is constrained by what the underlying
+storage hardware and filesystem actually do with write requests — not by the function
+itself. Four categories of limitation are worth understanding explicitly.
+
+Flash storage and wear-levelling.
+SSD controllers redirect writes to physically fresh cells to distribute wear evenly.
+The cells that held the previous data are not erased by an overwrite; they are simply
+marked available for future allocation and remain readable at the hardware level until
+overwritten by the controller. Software-level overwrite passes are therefore
+ineffective on flash. The correct remediation is a device-level erase command:
+blkdiscard for block devices that support TRIM, or the NVMe
+sanitize command for NVMe drives.
+
+Copy-on-write filesystems.
+On btrfs, ZFS, and APFS, modifying an existing file allocates new blocks for the new
+content; the original blocks are left intact and are returned to the free pool only
+when the filesystem's garbage collector runs. Shred overwrites the freshly
+allocated blocks, not the blocks that held the sensitive data. On these filesystems
+the function provides no meaningful erasure guarantee.
+
+Journalling filesystems.
+ext4 and XFS \textit{may} record block content in the journal before the overwrite
+reaches the data region. The original content can persist there until the journal
+wraps. The degree of exposure depends on the journal mode: data=writeback
+(the ext4 default) journals only metadata and is largely unaffected; data=journal
+commits data blocks to the journal and significantly widens the exposure window.
+
+Hard links, snapshots, and backups.
+A file with multiple hard links remains fully accessible through every name other than
+the one passed to Shred; only the directory entry is removed. Likewise, any
+OS snapshot or cloud backup taken before Shred is called captures the original
+content entirely outside the function's reach.
+
+\end{document}
